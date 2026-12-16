@@ -1,0 +1,415 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>Camera Capture Benchmark</title>
+<script src="https://unpkg.com/jszip@3.10.1/dist/jszip.min.js"></script>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: #000; color: #fff;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    overflow: hidden; overscroll-behavior: none;
+  }
+  #stage { position: fixed; inset: 0; }
+  #video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; background: #111; }
+  #canvas { display: none; }
+
+  #rotateNotice {
+    position: fixed; inset: 0; background: #000; color: #fff;
+    display: none; align-items: center; justify-content: center;
+    flex-direction: column; gap: 12px; z-index: 50; text-align: center; padding: 24px;
+  }
+  @media (orientation: portrait) {
+    #rotateNotice { display: flex; }
+    #stage { display: none; }
+  }
+  #rotateNotice .icon { font-size: 40px; }
+
+  .bar {
+    position: absolute; left: 0; right: 0;
+    background: rgba(0,0,0,0.6); backdrop-filter: blur(6px);
+    font-size: 11px; line-height: 1.5; padding: 6px 10px; z-index: 10;
+    font-variant-numeric: tabular-nums;
+  }
+  #topBar { top: 0; display: flex; flex-wrap: wrap; gap: 4px 16px; }
+  #topBar span { white-space: nowrap; }
+  #topBar b { color: #7fd2ff; font-weight: 600; }
+
+  #progressWrap { position: absolute; top: 34px; left: 0; right: 0; height: 3px; background: rgba(255,255,255,0.15); z-index: 10; }
+  #progressBar { height: 100%; width: 0%; background: #4ee07a; transition: width .2s; }
+
+  #bottomBar {
+    bottom: 0; display: flex; align-items: center; justify-content: space-between;
+    gap: 8px; padding: 10px 12px; flex-wrap: nowrap;
+  }
+  #setupPanel {
+    display: flex; gap: 6px; flex-wrap: wrap; max-width: 62%;
+  }
+  select {
+    background: #1b1f24; color: #fff; border: 1px solid #3a4048; border-radius: 6px;
+    font-size: 11px; padding: 5px 6px;
+  }
+  .actions { display: flex; gap: 8px; align-items: center; }
+  button {
+    font: inherit; font-weight: 700; font-size: 12px; border: none; border-radius: 8px;
+    padding: 10px 16px; cursor: pointer;
+  }
+  #startBtn { background: #4ee07a; color: #042b12; }
+  #pauseBtn { background: #ffcf4e; color: #332700; display: none; }
+  #exportBtn { background: #7fd2ff; color: #002233; display: none; }
+  #resetBtn { background: #3a4048; color: #fff; display: none; }
+  button:disabled { opacity: .4; }
+
+  #statusLine { position: absolute; top: 44px; left: 0; right: 0; text-align: center; font-size: 12px; z-index: 10; color: #ddd; }
+
+  #thumbStrip {
+    position: absolute; bottom: 58px; left: 0; right: 0; height: 64px;
+    display: flex; gap: 4px; overflow-x: auto; padding: 4px 8px; z-index: 10;
+  }
+  #thumbStrip img { height: 56px; border-radius: 4px; border: 1px solid rgba(255,255,255,0.3); }
+
+  #flash {
+    position: fixed; inset: 0; background: #fff; opacity: 0; pointer-events: none; z-index: 40;
+    transition: opacity 80ms;
+  }
+
+  #countdown {
+    position: absolute; top: 50%; left: 50%; transform: translate(-50%,-50%);
+    font-size: 64px; font-weight: 800; z-index: 20; text-shadow: 0 2px 12px rgba(0,0,0,0.8);
+    display: none;
+  }
+</style>
+</head>
+<body>
+
+<div id="rotateNotice">
+  <div class="icon">&#8635;</div>
+  <div>Rotate your phone to landscape<br>to run the benchmark</div>
+</div>
+
+<div id="stage">
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="canvas"></canvas>
+  <div id="flash"></div>
+  <div id="countdown"></div>
+
+  <div id="topBar" class="bar">
+    <span><b>OS</b> <span id="mOs">-</span></span>
+    <span><b>Browser</b> <span id="mBrowser">-</span></span>
+    <span><b>Requested</b> <span id="mReq">-</span></span>
+    <span><b>Actual</b> <span id="mActual">-</span></span>
+    <span><b>Aspect</b> <span id="mAspect">-</span></span>
+    <span><b>Format</b> <span id="mFormat">-</span></span>
+    <span><b>Quality</b> <span id="mQuality">-</span></span>
+    <span><b>Zoom</b> 1x (locked)</span>
+  </div>
+  <div id="progressWrap"><div id="progressBar"></div></div>
+  <div id="statusLine">Point camera at a fixed scene, then press Start</div>
+
+  <div id="thumbStrip"></div>
+
+  <div id="bottomBar" class="bar">
+    <div id="setupPanel">
+      <select id="selRes">
+        <option value="1080">1080p only</option>
+        <option value="4k">4K only</option>
+        <option value="both" selected>1080p + 4K</option>
+      </select>
+      <select id="selFmt">
+        <option value="both" selected>WebP + JPEG</option>
+        <option value="webp">WebP only</option>
+        <option value="jpeg">JPEG only</option>
+      </select>
+      <select id="selAr">
+        <option value="both" selected>16:9 + 4:3</option>
+        <option value="169">16:9 only</option>
+        <option value="43">4:3 only</option>
+      </select>
+      <select id="selShots">
+        <option value="5">5 shots/combo</option>
+        <option value="10" selected>10 shots/combo</option>
+      </select>
+    </div>
+    <div class="actions">
+      <button id="startBtn" onclick="startBenchmark()">Start</button>
+      <button id="pauseBtn" onclick="togglePause()">Pause</button>
+      <button id="exportBtn" onclick="exportZip()">Export ZIP</button>
+      <button id="resetBtn" onclick="location.reload()">Reset</button>
+    </div>
+  </div>
+</div>
+
+<script>
+// ---------- device/browser detect ----------
+function detectOS() {
+  const ua = navigator.userAgent;
+  if (/iPad|iPhone|iPod/.test(ua) && !window.MSStream) return "iOS";
+  if (/Android/.test(ua)) return "Android";
+  return "Other";
+}
+function detectBrowser() {
+  const ua = navigator.userAgent;
+  if (/CriOS/.test(ua)) return "Chrome (iOS)";
+  if (/FxiOS/.test(ua)) return "Firefox (iOS)";
+  if (/EdgiOS/.test(ua)) return "Edge (iOS)";
+  if (/Edg\//.test(ua)) return "Edge";
+  if (/SamsungBrowser/.test(ua)) return "Samsung Internet";
+  if (/Chrome\//.test(ua)) return "Chrome";
+  if (/CriOS/.test(ua)) return "Chrome (iOS)";
+  if (/Safari\//.test(ua) && /Version\//.test(ua)) return "Safari";
+  if (/Firefox\//.test(ua)) return "Firefox";
+  return "Unknown";
+}
+const OS = detectOS();
+const BROWSER = detectBrowser();
+document.getElementById('mOs').textContent = OS;
+document.getElementById('mBrowser').textContent = BROWSER;
+
+// ---------- config matrix ----------
+const RES = { "1080": { label: "1080p", w: 1920, h: 1080 }, "4k": { label: "4K", w: 3840, h: 2160 } };
+const AR  = { "169": { label: "16:9", value: 16/9 }, "43": { label: "4:3", value: 4/3 } };
+const FMT = {
+  webp: [
+    { label: "WebP 0.8", mime: "image/webp", q: 0.8 },
+    { label: "WebP 0.92", mime: "image/webp", q: 0.92 },
+    { label: "WebP 1.0", mime: "image/webp", q: 1.0 }
+  ],
+  jpeg: [
+    { label: "JPEG (browser default)", mime: "image/jpeg", q: undefined }
+  ]
+};
+
+function buildCombos() {
+  const resSel = document.getElementById('selRes').value;
+  const fmtSel = document.getElementById('selFmt').value;
+  const arSel = document.getElementById('selAr').value;
+
+  const resList = resSel === "both" ? Object.keys(RES) : [resSel];
+  const arList = arSel === "both" ? Object.keys(AR) : [arSel];
+  let fmtList = [];
+  if (fmtSel === "both" || fmtSel === "webp") fmtList = fmtList.concat(FMT.webp);
+  if (fmtSel === "both" || fmtSel === "jpeg") fmtList = fmtList.concat(FMT.jpeg);
+
+  const combos = [];
+  resList.forEach(rk => {
+    arList.forEach(ak => {
+      fmtList.forEach(f => {
+        combos.push({ resKey: rk, res: RES[rk], arKey: ak, ar: AR[ak], fmt: f });
+      });
+    });
+  });
+  return combos;
+}
+
+// ---------- state ----------
+let combos = [];
+let shotsPerCombo = 10;
+let comboIdx = 0, shotIdx = 0;
+let paused = false;
+let stopped = false;
+let currentStream = null;
+let captures = []; // {blob, filename, meta}
+
+const video = document.getElementById('video');
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+
+async function startBenchmark() {
+  document.getElementById('selRes').disabled = true;
+  document.getElementById('selFmt').disabled = true;
+  document.getElementById('selAr').disabled = true;
+  document.getElementById('selShots').disabled = true;
+  document.getElementById('startBtn').style.display = 'none';
+  document.getElementById('pauseBtn').style.display = 'inline-block';
+  document.getElementById('resetBtn').style.display = 'inline-block';
+
+  combos = buildCombos();
+  shotsPerCombo = parseInt(document.getElementById('selShots').value, 10);
+  comboIdx = 0; shotIdx = 0; captures = []; stopped = false; paused = false;
+
+  if (!combos.length) { setStatus('No configurations selected.'); return; }
+  await runCombo();
+}
+
+function togglePause() {
+  paused = !paused;
+  document.getElementById('pauseBtn').textContent = paused ? 'Resume' : 'Pause';
+  setStatus(paused ? 'Paused' : 'Resuming...');
+  if (!paused) runLoopStep();
+}
+
+function setStatus(t) { document.getElementById('statusLine').textContent = t; }
+
+function updateProgress() {
+  const total = combos.length * shotsPerCombo;
+  const done = comboIdx * shotsPerCombo + shotIdx;
+  document.getElementById('progressBar').style.width = (100 * done / total) + '%';
+}
+
+async function openStream(combo) {
+  if (currentStream) {
+    currentStream.getTracks().forEach(t => t.stop());
+    currentStream = null;
+  }
+  const constraints = {
+    video: {
+      facingMode: "environment",
+      width: { ideal: combo.res.w },
+      height: { ideal: combo.res.h },
+      aspectRatio: { ideal: combo.ar.value },
+      zoom: { ideal: 1 }
+    },
+    audio: false
+  };
+  const stream = await navigator.mediaDevices.getUserMedia(constraints);
+  currentStream = stream;
+  video.srcObject = stream;
+  await video.play();
+  await new Promise(r => setTimeout(r, 350)); // let exposure/focus settle
+
+  const track = stream.getVideoTracks()[0];
+  const settings = track.getSettings ? track.getSettings() : {};
+  return settings;
+}
+
+async function runCombo() {
+  if (comboIdx >= combos.length) { finishBenchmark(); return; }
+  const combo = combos[comboIdx];
+  setStatus(`Applying combo ${comboIdx+1}/${combos.length}: ${combo.res.label} · ${combo.ar.label} · ${combo.fmt.label}`);
+
+  let settings;
+  try {
+    settings = await openStream(combo);
+  } catch (e) {
+    setStatus('Camera error: ' + e.message + ' — skipping combo');
+    comboIdx++; shotIdx = 0;
+    return runCombo();
+  }
+
+  const actualW = settings.width || video.videoWidth;
+  const actualH = settings.height || video.videoHeight;
+  const actualAr = actualW && actualH ? (actualW / actualH).toFixed(2) : '-';
+
+  document.getElementById('mReq').textContent = `${combo.res.w}x${combo.res.h}`;
+  document.getElementById('mActual').textContent = `${actualW}x${actualH}`;
+  document.getElementById('mAspect').textContent = `${combo.ar.label} (actual ${actualAr})`;
+  document.getElementById('mFormat').textContent = combo.fmt.mime.replace('image/', '');
+  document.getElementById('mQuality').textContent = combo.fmt.q !== undefined ? combo.fmt.q : 'default';
+
+  shotIdx = 0;
+  runLoopStep();
+}
+
+async function runLoopStep() {
+  if (stopped || paused) return;
+  if (comboIdx >= combos.length) { finishBenchmark(); return; }
+  if (shotIdx >= shotsPerCombo) {
+    comboIdx++;
+    return runCombo();
+  }
+  await countdownAndCapture();
+  shotIdx++;
+  updateProgress();
+  if (!paused && !stopped) setTimeout(runLoopStep, 150);
+}
+
+function countdownAndCapture() {
+  return new Promise(resolve => {
+    flash();
+    captureFrame();
+    resolve();
+  });
+}
+
+function flash() {
+  const f = document.getElementById('flash');
+  f.style.opacity = '0.85';
+  setTimeout(() => { f.style.opacity = '0'; }, 90);
+}
+
+function captureFrame() {
+  const combo = combos[comboIdx];
+  const w = video.videoWidth, h = video.videoHeight;
+  if (!w || !h) return;
+  canvas.width = w; canvas.height = h;
+  ctx.drawImage(video, 0, 0, w, h);
+
+  const dataUrl = combo.fmt.q !== undefined
+    ? canvas.toDataURL(combo.fmt.mime, combo.fmt.q)
+    : canvas.toDataURL(combo.fmt.mime);
+
+  const byteLength = Math.round((dataUrl.length - dataUrl.indexOf(',') - 1) * 3 / 4);
+  const ext = combo.fmt.mime === 'image/webp' ? 'webp' : 'jpg';
+  const label = `${combo.res.label}_${combo.ar.label.replace(':','-')}_${combo.fmt.mime.replace('image/','')}${combo.fmt.q!==undefined ? '-'+combo.fmt.q : ''}`;
+  const filename = `${String(comboIdx+1).padStart(2,'0')}_${label}_shot${String(shotIdx+1).padStart(2,'0')}.${ext}`;
+
+  const meta = {
+    index: captures.length + 1,
+    combo: comboIdx + 1,
+    shot: shotIdx + 1,
+    os: OS,
+    browser: BROWSER,
+    requested_res: `${combo.res.w}x${combo.res.h}`,
+    actual_res: `${w}x${h}`,
+    aspect_ratio_target: combo.ar.label,
+    format: combo.fmt.mime.replace('image/',''),
+    quality: combo.fmt.q !== undefined ? combo.fmt.q : 'default',
+    file_size_kb: (byteLength / 1024).toFixed(1),
+    filename
+  };
+
+  captures.push({ dataUrl, filename, meta });
+  addThumb(dataUrl, meta);
+}
+
+function addThumb(dataUrl, meta) {
+  const strip = document.getElementById('thumbStrip');
+  const img = document.createElement('img');
+  img.src = dataUrl;
+  img.title = `${meta.filename} — ${meta.file_size_kb} KB`;
+  strip.appendChild(img);
+  strip.scrollLeft = strip.scrollWidth;
+}
+
+function finishBenchmark() {
+  stopped = true;
+  if (currentStream) { currentStream.getTracks().forEach(t => t.stop()); currentStream = null; }
+  setStatus(`Done — ${captures.length} photos captured across ${combos.length} configs. Tap Export to download.`);
+  document.getElementById('pauseBtn').style.display = 'none';
+  document.getElementById('exportBtn').style.display = 'inline-block';
+  document.getElementById('progressBar').style.width = '100%';
+}
+
+async function exportZip() {
+  setStatus('Zipping...');
+  const zip = new JSZip();
+  const folder = zip.folder(`benchmark_${OS}_${Date.now()}`);
+  let csv = 'index,combo,shot,os,browser,requested_res,actual_res,aspect_ratio_target,format,quality,file_size_kb,filename\n';
+  captures.forEach(c => {
+    const base64 = c.dataUrl.split(',')[1];
+    folder.file(c.filename, base64, { base64: true });
+    const m = c.meta;
+    csv += [m.index,m.combo,m.shot,m.os,m.browser,m.requested_res,m.actual_res,m.aspect_ratio_target,m.format,m.quality,m.file_size_kb,m.filename].join(',') + '\n';
+  });
+  folder.file('metadata.csv', csv);
+  const blob = await zip.generateAsync({ type: 'blob' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `camera_benchmark_${OS}_${Date.now()}.zip`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setStatus(`Exported ${captures.length} photos + metadata.csv`);
+}
+
+// keep screen awake if supported
+if ('wakeLock' in navigator) {
+  navigator.wakeLock.request('screen').catch(() => {});
+}
+</script>
+</body>
+</html>
