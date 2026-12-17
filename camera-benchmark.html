@@ -119,9 +119,12 @@
         <option value="both" selected>1080p + 4K</option>
       </select>
       <select id="selFmt">
-        <option value="both" selected>WebP + JPEG</option>
+        <option value="auto" selected>Auto (match real app exactly)</option>
+        <option value="both">WebP + JPEG (both passes)</option>
         <option value="webp">WebP only</option>
-        <option value="jpeg">JPEG only</option>
+        <option value="jpeg_single">JPEG single-pass only</option>
+        <option value="jpeg_double">JPEG double-pass only (real iOS flow)</option>
+        <option value="everything">Everything (webp + both jpeg modes)</option>
       </select>
       <select id="selAr">
         <option value="both" selected>16:9 + 4:3</option>
@@ -169,29 +172,47 @@ document.getElementById('mOs').textContent = OS;
 document.getElementById('mBrowser').textContent = BROWSER;
 
 // ---------- config matrix ----------
+// Verified against production code (frontend/src/context/utils.js, frontend-new/src/lib/legacyUtils.js):
+//   Android -> single-pass WebP at imgQualityFactor (cnv.toDataURL("image/webp", q))
+//   iOS     -> forced double-pass JPEG: pass 1 = cnv.toDataURL("image/jpeg") with NO quality arg
+//              (browser-default, uncontrolled), then pass 2 re-encodes that same bitmap via
+//              base64ToWebp() which (despite its name) outputs JPEG again at imgQualityFactor (0.8).
+//              webpFormatSupport defaults to true for every client, nothing found disabling it,
+//              so production always takes the double-pass branch on iOS today.
 const RES = { "1080": { label: "1080p", w: 1920, h: 1080 }, "4k": { label: "4K", w: 3840, h: 2160 } };
 const AR  = { "169": { label: "16:9", value: 16/9 }, "43": { label: "4:3", value: 4/3 } };
 const FMT = {
   webp: [
-    { label: "WebP 0.8", mime: "image/webp", q: 0.8 },
-    { label: "WebP 0.92", mime: "image/webp", q: 0.92 },
-    { label: "WebP 1.0", mime: "image/webp", q: 1.0 }
+    { label: "WebP 0.8", mime: "image/webp", q: 0.8, passes: 1 },
+    { label: "WebP 0.92", mime: "image/webp", q: 0.92, passes: 1 },
+    { label: "WebP 1.0", mime: "image/webp", q: 1.0, passes: 1 }
   ],
-  jpeg: [
-    { label: "JPEG (browser default)", mime: "image/jpeg", q: undefined }
+  jpeg_single: [
+    { label: "JPEG single-pass (browser default)", mime: "image/jpeg", q: undefined, passes: 1 }
+  ],
+  jpeg_double: [
+    { label: "JPEG double-pass (default→0.8, real iOS flow)", mime: "image/jpeg", q: 0.8, passes: 2 }
   ]
 };
 
 function buildCombos() {
   const resSel = document.getElementById('selRes').value;
-  const fmtSel = document.getElementById('selFmt').value;
+  let fmtSel = document.getElementById('selFmt').value;
   const arSel = document.getElementById('selAr').value;
+
+  if (fmtSel === "auto") {
+    // Matches production exactly: Android -> WebP single-pass, iOS -> JPEG double-pass
+    fmtSel = (OS === "iOS") ? "jpeg_double" : "webp";
+  }
 
   const resList = resSel === "both" ? Object.keys(RES) : [resSel];
   const arList = arSel === "both" ? Object.keys(AR) : [arSel];
   let fmtList = [];
-  if (fmtSel === "both" || fmtSel === "webp") fmtList = fmtList.concat(FMT.webp);
-  if (fmtSel === "both" || fmtSel === "jpeg") fmtList = fmtList.concat(FMT.jpeg);
+  if (fmtSel === "both") fmtList = fmtList.concat(FMT.webp, FMT.jpeg_double);
+  if (fmtSel === "everything") fmtList = fmtList.concat(FMT.webp, FMT.jpeg_single, FMT.jpeg_double);
+  if (fmtSel === "webp") fmtList = fmtList.concat(FMT.webp);
+  if (fmtSel === "jpeg_single") fmtList = fmtList.concat(FMT.jpeg_single);
+  if (fmtSel === "jpeg_double") fmtList = fmtList.concat(FMT.jpeg_double);
 
   const combos = [];
   resList.forEach(rk => {
@@ -296,8 +317,10 @@ async function runCombo() {
   document.getElementById('mReq').textContent = `${combo.res.w}x${combo.res.h}`;
   document.getElementById('mActual').textContent = `${actualW}x${actualH}`;
   document.getElementById('mAspect').textContent = `${combo.ar.label} (actual ${actualAr})`;
-  document.getElementById('mFormat').textContent = combo.fmt.mime.replace('image/', '');
-  document.getElementById('mQuality').textContent = combo.fmt.q !== undefined ? combo.fmt.q : 'default';
+  document.getElementById('mFormat').textContent = combo.fmt.mime.replace('image/', '') + (combo.fmt.passes === 2 ? ' (2-pass)' : '');
+  document.getElementById('mQuality').textContent = combo.fmt.passes === 2
+    ? `default→${combo.fmt.q}`
+    : (combo.fmt.q !== undefined ? combo.fmt.q : 'default');
 
   shotIdx = 0;
   runLoopStep();
@@ -317,11 +340,8 @@ async function runLoopStep() {
 }
 
 function countdownAndCapture() {
-  return new Promise(resolve => {
-    flash();
-    captureFrame();
-    resolve();
-  });
+  flash();
+  return captureFrame();
 }
 
 function flash() {
@@ -330,20 +350,54 @@ function flash() {
   setTimeout(() => { f.style.opacity = '0'; }, 90);
 }
 
-function captureFrame() {
+// Loads a data URL into an Image element (used to re-encode an already-encoded frame,
+// mirroring production's base64ToWebp()/loadImage() second pass).
+function loadImageFromDataUrl(url) {
+  return new Promise((resolve, reject) => {
+    const im = new Image();
+    im.onload = () => resolve(im);
+    im.onerror = reject;
+    im.src = url;
+  });
+}
+
+// Exact replica of production's base64ToWebp(image, allowUpgration=false, 0, 0):
+// draws the already-encoded image onto a fresh canvas at its OWN natural size (no resize),
+// then re-encodes as JPEG at `quality`. Named "ToWebp" in prod but outputs plain JPEG — a
+// known naming/comment bug in utils.js / legacyUtils.js, replicated here on purpose.
+async function iosSecondPassEncode(firstPassDataUrl, quality) {
+  const img = await loadImageFromDataUrl(firstPassDataUrl);
+  const c2 = document.createElement('canvas');
+  c2.width = img.naturalWidth;
+  c2.height = img.naturalHeight;
+  c2.getContext('2d').drawImage(img, 0, 0, img.naturalWidth, img.naturalHeight);
+  return c2.toDataURL('image/jpeg', quality);
+}
+
+async function captureFrame() {
   const combo = combos[comboIdx];
   const w = video.videoWidth, h = video.videoHeight;
   if (!w || !h) return;
   canvas.width = w; canvas.height = h;
   ctx.drawImage(video, 0, 0, w, h);
 
-  const dataUrl = combo.fmt.q !== undefined
-    ? canvas.toDataURL(combo.fmt.mime, combo.fmt.q)
-    : canvas.toDataURL(combo.fmt.mime);
+  let dataUrl, firstPassKb = null;
+
+  if (combo.fmt.passes === 2) {
+    // Real iOS flow: pass 1 = uncontrolled browser-default JPEG, pass 2 = JPEG @ quality factor
+    const firstPassDataUrl = canvas.toDataURL('image/jpeg');
+    firstPassKb = ((firstPassDataUrl.length - firstPassDataUrl.indexOf(',') - 1) * 3 / 4 / 1024);
+    dataUrl = await iosSecondPassEncode(firstPassDataUrl, combo.fmt.q);
+  } else {
+    dataUrl = combo.fmt.q !== undefined
+      ? canvas.toDataURL(combo.fmt.mime, combo.fmt.q)
+      : canvas.toDataURL(combo.fmt.mime);
+  }
 
   const byteLength = Math.round((dataUrl.length - dataUrl.indexOf(',') - 1) * 3 / 4);
   const ext = combo.fmt.mime === 'image/webp' ? 'webp' : 'jpg';
-  const label = `${combo.res.label}_${combo.ar.label.replace(':','-')}_${combo.fmt.mime.replace('image/','')}${combo.fmt.q!==undefined ? '-'+combo.fmt.q : ''}`;
+  const passSuffix = combo.fmt.passes === 2 ? '_2pass' : '';
+  const label = `${combo.res.label}_${combo.ar.label.replace(':','-')}_${combo.fmt.mime.replace('image/','')}${combo.fmt.q!==undefined ? '-'+combo.fmt.q : ''}${passSuffix}`;
   const filename = `${String(comboIdx+1).padStart(2,'0')}_${label}_shot${String(shotIdx+1).padStart(2,'0')}.${ext}`;
 
   const meta = {
@@ -356,7 +410,9 @@ function captureFrame() {
     actual_res: `${w}x${h}`,
     aspect_ratio_target: combo.ar.label,
     format: combo.fmt.mime.replace('image/',''),
-    quality: combo.fmt.q !== undefined ? combo.fmt.q : 'default',
+    passes: combo.fmt.passes,
+    quality: combo.fmt.passes === 2 ? `default->${combo.fmt.q}` : (combo.fmt.q !== undefined ? combo.fmt.q : 'default'),
+    first_pass_kb: firstPassKb !== null ? firstPassKb.toFixed(1) : '',
     file_size_kb: (byteLength / 1024).toFixed(1),
     filename
   };
@@ -387,12 +443,12 @@ async function exportZip() {
   setStatus('Zipping...');
   const zip = new JSZip();
   const folder = zip.folder(`benchmark_${OS}_${Date.now()}`);
-  let csv = 'index,combo,shot,os,browser,requested_res,actual_res,aspect_ratio_target,format,quality,file_size_kb,filename\n';
+  let csv = 'index,combo,shot,os,browser,requested_res,actual_res,aspect_ratio_target,format,passes,quality,first_pass_kb,file_size_kb,filename\n';
   captures.forEach(c => {
     const base64 = c.dataUrl.split(',')[1];
     folder.file(c.filename, base64, { base64: true });
     const m = c.meta;
-    csv += [m.index,m.combo,m.shot,m.os,m.browser,m.requested_res,m.actual_res,m.aspect_ratio_target,m.format,m.quality,m.file_size_kb,m.filename].join(',') + '\n';
+    csv += [m.index,m.combo,m.shot,m.os,m.browser,m.requested_res,m.actual_res,m.aspect_ratio_target,m.format,m.passes,m.quality,m.first_pass_kb,m.file_size_kb,m.filename].join(',') + '\n';
   });
   folder.file('metadata.csv', csv);
   const blob = await zip.generateAsync({ type: 'blob' });
