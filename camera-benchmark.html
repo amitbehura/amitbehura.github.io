@@ -127,13 +127,14 @@
         <option value="everything">Everything (webp + both jpeg modes)</option>
       </select>
       <select id="selAr">
-        <option value="both" selected>16:9 + 4:3</option>
-        <option value="169">16:9 only</option>
+        <option value="both">16:9 + 4:3</option>
+        <option value="169" selected>16:9 only</option>
         <option value="43">4:3 only</option>
       </select>
       <select id="selShots">
+        <option value="3" selected>3 shots/combo</option>
         <option value="5">5 shots/combo</option>
-        <option value="10" selected>10 shots/combo</option>
+        <option value="10">10 shots/combo</option>
       </select>
     </div>
     <div class="actions">
@@ -181,18 +182,17 @@ document.getElementById('mBrowser').textContent = BROWSER;
 //              so production always takes the double-pass branch on iOS today.
 const RES = { "1080": { label: "1080p", w: 1920, h: 1080 }, "4k": { label: "4K", w: 3840, h: 2160 } };
 const AR  = { "169": { label: "16:9", value: 16/9 }, "43": { label: "4:3", value: 4/3 } };
+const QUALITY_SWEEP = [0.80, 0.85, 0.90, 0.92, 1.0];
 const FMT = {
-  webp: [
-    { label: "WebP 0.8", mime: "image/webp", q: 0.8, passes: 1 },
-    { label: "WebP 0.92", mime: "image/webp", q: 0.92, passes: 1 },
-    { label: "WebP 1.0", mime: "image/webp", q: 1.0, passes: 1 }
-  ],
+  webp: QUALITY_SWEEP.map(q => (
+    { label: `WebP ${q}`, mime: "image/webp", q, passes: 1 }
+  )),
   jpeg_single: [
     { label: "JPEG single-pass (browser default)", mime: "image/jpeg", q: undefined, passes: 1 }
   ],
-  jpeg_double: [
-    { label: "JPEG double-pass (default→0.8, real iOS flow)", mime: "image/jpeg", q: 0.8, passes: 2 }
-  ]
+  jpeg_double: QUALITY_SWEEP.map(q => (
+    { label: `JPEG double-pass (default→${q}, real iOS flow)`, mime: "image/jpeg", q, passes: 2 }
+  ))
 };
 
 function buildCombos() {
