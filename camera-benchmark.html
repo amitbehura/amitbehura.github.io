@@ -113,29 +113,7 @@
 
   <div id="bottomBar" class="bar">
     <div id="setupPanel">
-      <select id="selRes">
-        <option value="1080">1080p only</option>
-        <option value="4k">4K only</option>
-        <option value="both" selected>1080p + 4K</option>
-      </select>
-      <select id="selFmt">
-        <option value="auto" selected>Auto (match real app exactly)</option>
-        <option value="both">WebP + JPEG (both passes)</option>
-        <option value="webp">WebP only</option>
-        <option value="jpeg_single">JPEG single-pass only</option>
-        <option value="jpeg_double">JPEG double-pass only (real iOS flow)</option>
-        <option value="everything">Everything (webp + both jpeg modes)</option>
-      </select>
-      <select id="selAr">
-        <option value="both">16:9 + 4:3</option>
-        <option value="169" selected>16:9 only</option>
-        <option value="43">4:3 only</option>
-      </select>
-      <select id="selShots">
-        <option value="3" selected>3 shots/combo</option>
-        <option value="5">5 shots/combo</option>
-        <option value="10">10 shots/combo</option>
-      </select>
+      <span id="planText">9 photos: 1080p at 1.0, 0.9, 0.8, 0.7 and 4K at 0.7, 0.6, 0.5, 0.4, 0.3. Format follows your phone (Android: WebP, iPhone: JPEG two-pass, same as the real app).</span>
     </div>
     <div class="actions">
       <button id="startBtn" onclick="startBenchmark()">Start</button>
@@ -182,44 +160,22 @@ document.getElementById('mBrowser').textContent = BROWSER;
 //              so production always takes the double-pass branch on iOS today.
 const RES = { "1080": { label: "1080p", w: 1920, h: 1080 }, "4k": { label: "4K", w: 3840, h: 2160 } };
 const AR  = { "169": { label: "16:9", value: 16/9 }, "43": { label: "4:3", value: 4/3 } };
-const QUALITY_SWEEP = [0.80, 0.85, 0.90, 0.92, 1.0];
-const FMT = {
-  webp: QUALITY_SWEEP.map(q => (
-    { label: `WebP ${q}`, mime: "image/webp", q, passes: 1 }
-  )),
-  jpeg_single: [
-    { label: "JPEG single-pass (browser default)", mime: "image/jpeg", q: undefined, passes: 1 }
-  ],
-  jpeg_double: QUALITY_SWEEP.map(q => (
-    { label: `JPEG double-pass (default→${q}, real iOS flow)`, mime: "image/jpeg", q, passes: 2 }
-  ))
-};
+// Fixed plan: one photo per setting. 16:9 only. Format follows the OS (matches production).
+const PLAN = [
+  { resKey: "1080", qualities: [1.0, 0.9, 0.8, 0.7] },
+  { resKey: "4k",   qualities: [0.7, 0.6, 0.5, 0.4, 0.3] }
+];
 
 function buildCombos() {
-  const resSel = document.getElementById('selRes').value;
-  let fmtSel = document.getElementById('selFmt').value;
-  const arSel = document.getElementById('selAr').value;
-
-  if (fmtSel === "auto") {
-    // Matches production exactly: Android -> WebP single-pass, iOS -> JPEG double-pass
-    fmtSel = (OS === "iOS") ? "jpeg_double" : "webp";
-  }
-
-  const resList = resSel === "both" ? Object.keys(RES) : [resSel];
-  const arList = arSel === "both" ? Object.keys(AR) : [arSel];
-  let fmtList = [];
-  if (fmtSel === "both") fmtList = fmtList.concat(FMT.webp, FMT.jpeg_double);
-  if (fmtSel === "everything") fmtList = fmtList.concat(FMT.webp, FMT.jpeg_single, FMT.jpeg_double);
-  if (fmtSel === "webp") fmtList = fmtList.concat(FMT.webp);
-  if (fmtSel === "jpeg_single") fmtList = fmtList.concat(FMT.jpeg_single);
-  if (fmtSel === "jpeg_double") fmtList = fmtList.concat(FMT.jpeg_double);
-
+  // Android -> WebP single-pass; iOS -> JPEG double-pass (pass 1 browser default, pass 2 at quality)
+  const isIOS = (OS === "iOS");
   const combos = [];
-  resList.forEach(rk => {
-    arList.forEach(ak => {
-      fmtList.forEach(f => {
-        combos.push({ resKey: rk, res: RES[rk], arKey: ak, ar: AR[ak], fmt: f });
-      });
+  PLAN.forEach(p => {
+    p.qualities.forEach(q => {
+      const fmt = isIOS
+        ? { label: `JPEG double-pass (default→${q}, real iOS flow)`, mime: "image/jpeg", q, passes: 2 }
+        : { label: `WebP ${q}`, mime: "image/webp", q, passes: 1 };
+      combos.push({ resKey: p.resKey, res: RES[p.resKey], arKey: "169", ar: AR["169"], fmt });
     });
   });
   return combos;
@@ -232,6 +188,8 @@ let comboIdx = 0, shotIdx = 0;
 let paused = false;
 let stopped = false;
 let currentStream = null;
+let streamRes = null;   // resolution key the open stream was requested at
+let frameRes = null;    // resolution key of the frame currently held in the canvas
 let captures = []; // {blob, filename, meta}
 
 const video = document.getElementById('video');
@@ -239,16 +197,12 @@ const canvas = document.getElementById('canvas');
 const ctx = canvas.getContext('2d');
 
 async function startBenchmark() {
-  document.getElementById('selRes').disabled = true;
-  document.getElementById('selFmt').disabled = true;
-  document.getElementById('selAr').disabled = true;
-  document.getElementById('selShots').disabled = true;
   document.getElementById('startBtn').style.display = 'none';
   document.getElementById('pauseBtn').style.display = 'inline-block';
   document.getElementById('resetBtn').style.display = 'inline-block';
 
   combos = buildCombos();
-  shotsPerCombo = parseInt(document.getElementById('selShots').value, 10);
+  shotsPerCombo = 1;
   comboIdx = 0; shotIdx = 0; captures = []; stopped = false; paused = false;
 
   if (!combos.length) { setStatus('No configurations selected.'); return; }
@@ -303,7 +257,12 @@ async function runCombo() {
 
   let settings;
   try {
-    settings = await openStream(combo);
+    // Same resolution as the previous setting: keep the stream and the captured frame,
+    // so every quality at one resolution is encoded from the same frame.
+    settings = (currentStream && streamRes === combo.resKey)
+      ? currentStream.getVideoTracks()[0].getSettings()
+      : await openStream(combo);
+    streamRes = combo.resKey;
   } catch (e) {
     setStatus('Camera error: ' + e.message + ' — skipping combo');
     comboIdx++; shotIdx = 0;
@@ -376,10 +335,15 @@ async function iosSecondPassEncode(firstPassDataUrl, quality) {
 
 async function captureFrame() {
   const combo = combos[comboIdx];
-  const w = video.videoWidth, h = video.videoHeight;
-  if (!w || !h) return;
-  canvas.width = w; canvas.height = h;
-  ctx.drawImage(video, 0, 0, w, h);
+  // Grab ONE frame per resolution; every quality at that resolution re-encodes the same pixels.
+  if (frameRes !== combo.resKey) {
+    const vw = video.videoWidth, vh = video.videoHeight;
+    if (!vw || !vh) return;
+    canvas.width = vw; canvas.height = vh;
+    ctx.drawImage(video, 0, 0, vw, vh);
+    frameRes = combo.resKey;
+  }
+  const w = canvas.width, h = canvas.height;
 
   let dataUrl, firstPassKb = null;
 
